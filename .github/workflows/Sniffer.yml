@@ -102,7 +102,7 @@ jobs:
               private var stepIdx = -1
               private var lastCaptureTime = 0L
               private val capturedPerStep = LinkedHashMap<String, MutableList<String>>()
-              private val extraSignals = mutableListOf<String>()
+              private val uniqueExtraMap = LinkedHashMap<String, Pair<Int, String>>()
               private val sysSnapshot = HashMap<String, String>()
               private val handler = Handler(Looper.getMainLooper())
               private var mediaSession: MediaSession? = null
@@ -114,6 +114,7 @@ jobs:
               private lateinit var btnStart: Button
               private lateinit var btnNext: Button
               private lateinit var btnSave: Button
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -213,7 +214,7 @@ jobs:
 
               private fun startWizard() {
                   capturedPerStep.clear()
-                  extraSignals.clear()
+                  uniqueExtraMap.clear()
                   steps.forEach { capturedPerStep[it] = mutableListOf() }
                   isRunning = true
                   stepIdx = 0
@@ -250,19 +251,24 @@ jobs:
 
               private fun recordSignal(source: String, detail: String) {
                   val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
-                  val line = "[$ts] [$source] $detail"
-                  appendFeed(line)
+                  val sigKey = "[$source] $detail"
+                  val line = "[$ts] $sigKey"
 
-                  if (!isRunning) {
-                      extraSignals.add(line)
-                      return
+                  val prev = uniqueExtraMap[sigKey]
+                  if (prev == null) {
+                      uniqueExtraMap[sigKey] = 1 to ts
+                      appendFeed(line)
+                  } else {
+                      uniqueExtraMap[sigKey] = (prev.first + 1) to prev.second
                   }
 
-                  if (stepIdx in steps.indices) {
+                  if (isRunning && stepIdx in steps.indices) {
                       val curStep = steps[stepIdx]
                       val list = capturedPerStep[curStep] ?: mutableListOf()
-                      list.add(line)
-                      capturedPerStep[curStep] = list
+                      if (list.none { it.endsWith(sigKey) }) {
+                          list.add(line)
+                          capturedPerStep[curStep] = list
+                      }
 
                       val now = System.currentTimeMillis()
                       if (now - lastCaptureTime > 650) {
@@ -274,8 +280,6 @@ jobs:
                               }
                           }, 1200)
                       }
-                  } else {
-                      extraSignals.add(line)
                   }
               }
 
@@ -318,7 +322,6 @@ jobs:
                   val night = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
                   recordSignal("CONFIG_CHANGE", "uiMode=${newConfig.uiMode} NIGHT_MODE=$night")
               }
-
               private fun setupMediaSession() {
                   try {
                       val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -367,7 +370,8 @@ jobs:
               private fun snapshotSystemSettings(initial: Boolean) {
                   val tables = listOf(
                       "SYS" to Settings.System.CONTENT_URI,
-                      "GLB" to Settings.Global.CONTENT_URI
+                      "GLB" to Settings.Global.CONTENT_URI,
+                      "SEC" to Settings.Secure.CONTENT_URI
                   )
                   for ((prefix, uri) in tables) {
                       try {
@@ -402,7 +406,7 @@ jobs:
                           Runtime.getRuntime().exec("logcat -c").waitFor()
                           val proc = Runtime.getRuntime().exec("logcat -v brief")
                           val br = BufferedReader(InputStreamReader(proc.inputStream))
-                          val keywords = listOf("canbus", "mcu", "zq", "dofun", "ill", "light", "key", "steer", "wheel", "idrive", "c83")
+                          val keywords = listOf("canbus", "mcu", "zq", "dofun", "ill", "light", "key", "steer", "wheel", "idrive", "c83", "uart", "serial", "protocol", "frame", "0x")
                           while (logcatRunning) {
                               val line = br.readLine() ?: break
                               val low = line.lowercase(Locale.US)
@@ -419,6 +423,7 @@ jobs:
                   sb.append("====================================================\n")
                   sb.append("RAPORT DIAGNOSTYCZNY CAN / MCU BMW E60 (ZQ9109)\n")
                   sb.append("Data: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}\n")
+                  sb.append("Liczba unikalnych ramek/zdarzeń: ${uniqueExtraMap.size}\n")
                   sb.append("====================================================\n\n")
 
                   for (st in steps) {
@@ -433,10 +438,23 @@ jobs:
                   }
 
                   sb.append("====================================================\n")
-                  sb.append("POZOSTAŁE / NIEROPOZNANE SYGNAŁY DO ANALIZY:\n")
+                  sb.append("UNIKALNE ODEBRANE RAMKI POSEGREGOWANE WG KATEGORII:\n")
                   sb.append("====================================================\n")
-                  if (extraSignals.isEmpty()) sb.append("(Brak dodatkowych sygnałów)\n")
-                  else extraSignals.takeLast(250).forEach { sb.append("$it\n") }
+
+                  val grouped = uniqueExtraMap.entries.groupBy { entry ->
+                      entry.key.substringAfter("[").substringBefore("]")
+                  }.toSortedMap()
+
+                  if (grouped.isEmpty()) {
+                      sb.append("(Brak dodatkowych sygnałów)\n")
+                  } else {
+                      for ((category, entries) in grouped) {
+                          sb.append("\n--- KATEGORIA: $category (${entries.size} unikalnych) ---\n")
+                          entries.sortedBy { it.key }.forEach { (sig, meta) ->
+                              sb.append("  • $sig   [ilość: ${meta.first}x, pierwszy: ${meta.second}]\n")
+                          }
+                      }
+                  }
 
                   val fileName = "E60_CAN_RAPORT.txt"
                   val savedPaths = mutableListOf<String>()
@@ -455,7 +473,7 @@ jobs:
                       } catch (_: Throwable) {}
                   }
                   Toast.makeText(this, "Zapisano raport:\n" + savedPaths.joinToString("\n"), Toast.LENGTH_LONG).show()
-                  appendFeed("💾 ZAPISANO RAPORT DO: " + savedPaths.joinToString(" | "))
+                  appendFeed("💾 ZAPISANO POSEGREGOWANY RAPORT DO: " + savedPaths.joinToString(" | "))
               }
 
               override fun onDestroy() {
