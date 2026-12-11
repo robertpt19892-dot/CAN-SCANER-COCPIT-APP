@@ -269,6 +269,17 @@ jobs:
                           list.add(line)
                           capturedPerStep[curStep] = list
                       }
+                  }
+              }
+
+
+                  if (isRunning && stepIdx in steps.indices) {
+                      val curStep = steps[stepIdx]
+                      val list = capturedPerStep[curStep] ?: mutableListOf()
+                      if (list.none { it.endsWith(sigKey) }) {
+                          list.add(line)
+                          capturedPerStep[curStep] = list
+                      }
 
                       val now = System.currentTimeMillis()
                       if (now - lastCaptureTime > 650) {
@@ -404,15 +415,11 @@ jobs:
                   Thread {
                       try {
                           Runtime.getRuntime().exec("logcat -c").waitFor()
-                          val proc = Runtime.getRuntime().exec("logcat -v brief")
+                          val proc = Runtime.getRuntime().exec("logcat -v brief WY-CanbusState:D CmdHandler:D CarInputManager:D launcherLogicManager:D Car-McuEventReceiver:D *:S")
                           val br = BufferedReader(InputStreamReader(proc.inputStream))
-                          val keywords = listOf("canbus", "mcu", "zq", "dofun", "ill", "light", "key", "steer", "wheel", "idrive", "c83", "uart", "serial", "protocol", "frame", "0x")
                           while (logcatRunning) {
                               val line = br.readLine() ?: break
-                              val low = line.lowercase(Locale.US)
-                              if (!low.contains("e60cansniffer") && keywords.any { low.contains(it) }) {
-                                  runOnUiThread { recordSignal("LOGCAT", line.take(220)) }
-                              }
+                              runOnUiThread { recordSignal("CAN_MCU", line.take(240)) }
                           }
                       } catch (_: Throwable) {}
                   }.start()
