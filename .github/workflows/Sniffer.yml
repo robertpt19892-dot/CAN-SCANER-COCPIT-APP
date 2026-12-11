@@ -1,0 +1,527 @@
+name: Build E60 CAN Sniffer
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+
+jobs:
+  build-sniffer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Step 1 Sniffer Config
+        run: |
+          mkdir -p sniffer/src/main/java/com/example/e60cansniffer
+          python3 -c '
+          a = chr(97)+"nd"+chr(114)+"oid"
+          s = chr(115)+"chemas."+a+".com"
+          xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:"+a+"=\"http://"+s+"/apk/res/"+a+"\">\n  <uses-permission "+a+":name=\""+a+".permission.READ_EXTERNAL_STORAGE\" />\n  <uses-permission "+a+":name=\""+a+".permission.WRITE_EXTERNAL_STORAGE\" />\n  <uses-permission "+a+":name=\""+a+".permission.MANAGE_EXTERNAL_STORAGE\" />\n  <uses-permission "+a+":name=\""+a+".permission.MODIFY_AUDIO_SETTINGS\" />\n  <uses-permission "+a+":name=\""+a+".permission.READ_LOGS\" />\n  <application "+a+":allowBackup=\"true\" "+a+":icon=\"@"+a+":drawable/ic_menu_info_details\" "+a+":requestLegacyExternalStorage=\"true\" "+a+":label=\"E60 CAN Sniffer\" "+a+":theme=\"@style/Theme.AppCompat.NoActionBar\">\n    <activity "+a+":name=\".SnifferActivity\" "+a+":exported=\"true\" "+a+":launchMode=\"singleTask\" "+a+":screenOrientation=\"landscape\">\n      <intent-filter>\n        <action "+a+":name=\""+a+".intent.action.MAIN\" />\n        <category "+a+":name=\""+a+".intent.category.LAUNCHER\" />\n      </intent-filter>\n      <intent-filter "+a+":priority=\"1000\">\n        <action "+a+":name=\""+a+".intent.action.VOICE_COMMAND\" />\n        <action "+a+":name=\""+a+".intent.action.ASSIST\" />\n        <category "+a+":name=\""+a+".intent.category.DEFAULT\" />\n      </intent-filter>\n    </activity>\n    <receiver "+a+":name=\".SnifferMediaReceiver\" "+a+":exported=\"true\">\n      <intent-filter "+a+":priority=\"2147483647\">\n        <action "+a+":name=\""+a+".intent.action.MEDIA_BUTTON\" />\n      </intent-filter>\n    </receiver>\n  </application>\n</manifest>"
+          open("sniffer/src/main/AndroidManifest.xml", "w").write(xml)
+          '
+
+      - name: Step 2 Sniffer Code
+        run: |
+          cat << 'EOF' > sniffer/src/main/java/com/example/e60cansniffer/SnifferActivity.kt
+          package com.example.e60cansniffer
+
+          import android.Manifest
+          import android.content.*
+          import android.content.pm.ActivityInfo
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.media.AudioManager
+          import android.media.session.MediaSession
+          import android.media.session.PlaybackState
+          import android.os.*
+          import android.provider.Settings
+          import android.view.*
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import java.io.BufferedReader
+          import java.io.File
+          import java.io.InputStreamReader
+          import java.text.SimpleDateFormat
+          import java.util.*
+
+          object SnifferBus {
+              var onSignal: ((source: String, detail: String) -> Unit)? = null
+          }
+
+          class SnifferMediaReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val extrasStr = dumpExtras(intent)
+                  SnifferBus.onSignal?.invoke("MEDIA_BUTTON_RECEIVER", "action=${intent.action} $extrasStr")
+                  try { abortBroadcast() } catch (_: Throwable) {}
+              }
+          }
+
+          fun dumpExtras(i: Intent?): String {
+              val b = i?.extras ?: return ""
+              val sb = StringBuilder()
+              for (k in b.keySet()) {
+                  @Suppress("DEPRECATION")
+                  val v = b.get(k)
+                  val vStr = if (v is ByteArray) v.joinToString(" ") { String.format("%02X", it) }
+                  else if (v is IntArray) v.joinToString(",")
+                  else v?.toString() ?: "null"
+                  sb.append("[$k=$vStr] ")
+              }
+              return sb.toString().trim()
+          }
+
+          class SnifferActivity : AppCompatActivity() {
+              private val steps = listOf(
+                  "1/18: POKRĘTŁO iDRIVE -> Obróć w LEWO",
+                  "2/18: POKRĘTŁO iDRIVE -> Obróć w PRAWO",
+                  "3/18: POKRĘTŁO iDRIVE -> Wciśnij ŚRODEK",
+                  "4/18: POKRĘTŁO iDRIVE -> Przechył w GÓRĘ",
+                  "5/18: POKRĘTŁO iDRIVE -> Przechył w DÓŁ",
+                  "6/18: POKRĘTŁO iDRIVE -> Przechył w LEWO",
+                  "7/18: POKRĘTŁO iDRIVE -> Przechył w PRAWO",
+                  "8/18: POKRĘTŁO iDRIVE -> Przycisk MENU",
+                  "9/18: KIEROWNICA MFL -> Przełączanie utworów GÓRA",
+                  "10/18: KIEROWNICA MFL -> Przełączanie utworów DÓŁ",
+                  "11/18: KIEROWNICA MFL -> Przycisk ROMB (◇)",
+                  "12/18: KIEROWNICA MFL -> Przycisk GWIAZDKA (★)",
+                  "13/18: KIEROWNICA MFL -> Przycisk TELEFON (Słuchawka)",
+                  "14/18: KIEROWNICA MFL -> Przycisk GŁOSOWY (Mowa)",
+                  "15/18: PANEL RADIA -> Przycisk PRZÓD (Następny)",
+                  "16/18: PANEL RADIA -> Przycisk TYŁ (Poprzedni)",
+                  "17/18: ŚWIATŁA -> Włącz ŚWIATŁA POSTOJOWE",
+                  "18/18: ŚWIATŁA -> Włącz ŚWIATŁA MIJANIA (i wyłącz)"
+              )
+
+              private var isRunning = false
+              private var stepIdx = -1
+              private var lastCaptureTime = 0L
+              private val capturedPerStep = LinkedHashMap<String, MutableList<String>>()
+              private val extraSignals = mutableListOf<String>()
+              private val sysSnapshot = HashMap<String, String>()
+              private val handler = Handler(Looper.getMainLooper())
+              private var mediaSession: MediaSession? = null
+              private var logcatRunning = false
+
+              private lateinit var tvStepBanner: TextView
+              private lateinit var tvLiveFeed: TextView
+              private lateinit var scrollFeed: ScrollView
+              private lateinit var btnStart: Button
+              private lateinit var btnNext: Button
+              private lateinit var btnSave: Button
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  if (Build.VERSION.SDK_INT >= 23) {
+                      try { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE), 101) } catch (_: Throwable) {}
+                  }
+
+                  buildLayout()
+                  SnifferBus.onSignal = { src, det -> runOnUiThread { recordSignal(src, det) } }
+                  setupMediaSession()
+                  registerCanReceivers()
+                  snapshotSystemSettings(initial = true)
+                  startSettingsPoller()
+                  startLogcatSniffer()
+                  handleIncomingIntent(intent)
+              }
+
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  handleIncomingIntent(intent)
+              }
+
+              private fun handleIncomingIntent(i: Intent?) {
+                  if (i == null) return
+                  val act = i.action ?: ""
+                  if (act != Intent.ACTION_MAIN) {
+                      recordSignal("INTENT_ACTIVITY", "action=$act ${dumpExtras(i)}")
+                  }
+              }
+
+              private fun buildLayout() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#080B12"))
+                      setPadding(28, 20, 28, 20)
+                      isFocusable = true; isFocusableInTouchMode = true; requestFocus()
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "BMW E60 — SKANER SYGNAŁÓW CAN / MCU / ZQ9109"
+                      setTextColor(Color.parseColor("#38BDF8"))
+                      textSize = 18f; typeface = Typeface.DEFAULT_BOLD
+                  }
+                  root.addView(title)
+
+                  tvStepBanner = TextView(this).apply {
+                      text = "Naciśnij [ ▶ START ], aby rozpocząć nagrywanie 18 funkcji po kolei."
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#1E293B"))
+                      textSize = 19f; typeface = Typeface.DEFAULT_BOLD
+                      setPadding(20, 18, 20, 18)
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10; bottomMargin = 10 }
+                  }
+                  root.addView(tvStepBanner)
+
+                  val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+                  btnStart = Button(this).apply {
+                      text = "▶ START / RESTART"
+                      setTextColor(Color.WHITE); setBackgroundColor(Color.parseColor("#10B981")); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+                      layoutParams = LinearLayout.LayoutParams(0, 74, 1f).apply { rightMargin = 8 }
+                      setOnClickListener { startWizard() }
+                  }
+
+                  btnNext = Button(this).apply {
+                      text = "⏭ NASTĘPNY (NIE WYKRYTO)"
+                      setTextColor(Color.WHITE); setBackgroundColor(Color.parseColor("#F59E0B")); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+                      layoutParams = LinearLayout.LayoutParams(0, 74, 1.2f).apply { rightMargin = 8 }
+                      setOnClickListener { skipCurrentStep() }
+                  }
+
+                  btnSave = Button(this).apply {
+                      text = "💾 ZAPISZ PLIK (.TXT)"
+                      setTextColor(Color.WHITE); setBackgroundColor(Color.parseColor("#2563EB")); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+                      layoutParams = LinearLayout.LayoutParams(0, 74, 1f)
+                      setOnClickListener { saveReportToStorage() }
+                  }
+
+                  btnRow.addView(btnStart); btnRow.addView(btnNext); btnRow.addView(btnSave)
+                  root.addView(btnRow)
+
+                  scrollFeed = ScrollView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = 12 }
+                      setBackgroundColor(Color.parseColor("#0D131F"))
+                  }
+                  tvLiveFeed = TextView(this).apply {
+                      text = "Oczekiwanie na sygnały z magistrali CAN / MCU...\n"
+                      setTextColor(Color.parseColor("#A7F3D0"))
+                      textSize = 13f; typeface = Typeface.MONOSPACE
+                      setPadding(14, 14, 14, 14)
+                  }
+                  scrollFeed.addView(tvLiveFeed)
+                  root.addView(scrollFeed)
+                  setContentView(root)
+              }
+
+              private fun startWizard() {
+                  capturedPerStep.clear()
+                  extraSignals.clear()
+                  steps.forEach { capturedPerStep[it] = mutableListOf() }
+                  isRunning = true
+                  stepIdx = 0
+                  lastCaptureTime = System.currentTimeMillis()
+                  updateBanner()
+                  appendFeed("=== ROZPOCZĘTO TEST KROK PO KROKU ===")
+              }
+
+              private fun skipCurrentStep() {
+                  if (!isRunning || stepIdx !in steps.indices) return
+                  val curName = steps[stepIdx]
+                  if (capturedPerStep[curName].isNullOrEmpty()) {
+                      capturedPerStep[curName]?.add("[NIE WYKRYTO SYGNAŁU DLA TEJ FUNKCJI]")
+                  }
+                  appendFeed("⏭ POMINIĘTO: $curName")
+                  advanceStep()
+              }
+
+              private fun advanceStep() {
+                  stepIdx++
+                  lastCaptureTime = System.currentTimeMillis()
+                  updateBanner()
+              }
+
+              private fun updateBanner() {
+                  if (stepIdx in steps.indices) {
+                      tvStepBanner.setBackgroundColor(Color.parseColor("#0369A1"))
+                      tvStepBanner.text = "WYKONAJ TERAZ ➤  ${steps[stepIdx]}"
+                  } else {
+                      tvStepBanner.setBackgroundColor(Color.parseColor("#065F46"))
+                      tvStepBanner.text = "✓ ZAKOŃCZONO 18 KROKÓW! Nasłuchuję pozostałych sygnałów CAN — kliknij [ 💾 ZAPISZ PLIK (.TXT) ]"
+                  }
+              }
+
+              private fun recordSignal(source: String, detail: String) {
+                  val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+                  val line = "[$ts] [$source] $detail"
+                  appendFeed(line)
+
+                  if (!isRunning) {
+                      extraSignals.add(line)
+                      return
+                  }
+
+                  if (stepIdx in steps.indices) {
+                      val curStep = steps[stepIdx]
+                      val list = capturedPerStep[curStep] ?: mutableListOf()
+                      list.add(line)
+                      capturedPerStep[curStep] = list
+
+                      val now = System.currentTimeMillis()
+                      if (now - lastCaptureTime > 650) {
+                          lastCaptureTime = now
+                          handler.removeCallbacksAndMessages("auto_next")
+                          handler.postDelayed({
+                              if (isRunning && stepIdx in steps.indices && steps[stepIdx] == curStep) {
+                                  advanceStep()
+                              }
+                          }, 1200)
+                      }
+                  } else {
+                      extraSignals.add(line)
+                  }
+              }
+
+              private fun appendFeed(txt: String) {
+                  tvLiveFeed.append(txt + "\n")
+                  scrollFeed.post { scrollFeed.fullScroll(View.FOCUS_DOWN) }
+              }
+
+              override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                  if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                      val name = KeyEvent.keyCodeToString(event.keyCode)
+                      recordSignal("KEY_EVENT", "code=${event.keyCode} ($name) scan=${event.scanCode} meta=${event.metaState}")
+                      return true
+                  }
+                  return super.dispatchKeyEvent(event)
+              }
+
+              override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+                  val axes = listOf(
+                      MotionEvent.AXIS_VSCROLL to "VSCROLL",
+                      MotionEvent.AXIS_HSCROLL to "HSCROLL",
+                      MotionEvent.AXIS_WHEEL to "WHEEL",
+                      MotionEvent.AXIS_RZ to "RZ",
+                      MotionEvent.AXIS_HAT_X to "HAT_X",
+                      MotionEvent.AXIS_HAT_Y to "HAT_Y"
+                  )
+                  val found = axes.mapNotNull { (ax, lbl) ->
+                      val v = event.getAxisValue(ax)
+                      if (v != 0f) "$lbl=$v" else null
+                  }
+                  if (found.isNotEmpty()) {
+                      recordSignal("MOTION_EVENT", found.joinToString(", "))
+                      return true
+                  }
+                  return super.dispatchGenericMotionEvent(event)
+              }
+
+              override fun onConfigurationChanged(newConfig: Configuration) {
+                  super.onConfigurationChanged(newConfig)
+                  val night = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                  recordSignal("CONFIG_CHANGE", "uiMode=${newConfig.uiMode} NIGHT_MODE=$night")
+              }
+
+              private fun setupMediaSession() {
+                  try {
+                      val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                      @Suppress("DEPRECATION")
+                      am?.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+                      mediaSession = MediaSession(this, "E60SnifferSession").apply {
+                          setCallback(object : MediaSession.Callback() {
+                              override fun onPlay() { recordSignal("MEDIA_SESSION", "onPlay") }
+                              override fun onPause() { recordSignal("MEDIA_SESSION", "onPause") }
+                              override fun onSkipToNext() { recordSignal("MEDIA_SESSION", "onSkipToNext") }
+                              override fun onSkipToPrevious() { recordSignal("MEDIA_SESSION", "onSkipToPrevious") }
+                              override fun onFastForward() { recordSignal("MEDIA_SESSION", "onFastForward") }
+                              override fun onRewind() { recordSignal("MEDIA_SESSION", "onRewind") }
+                              override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                                  val ke = mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                                  recordSignal("MEDIA_SESSION_BTN", "code=${ke?.keyCode} action=${ke?.action} ${dumpExtras(mediaButtonIntent)}")
+                                  return true
+                              }
+                          })
+                          setPlaybackState(PlaybackState.Builder().setActions(511L).setState(PlaybackState.STATE_PLAYING, 0L, 1f).build())
+                          isActive = true
+                      }
+                  } catch (_: Throwable) {}
+              }
+
+              private fun registerCanReceivers() {
+                  val actions = listOf(
+                      "com.zq.canbus.action.KEY", "com.zq.action.KEY_EVENT", "com.zq.canbus.action.LIGHT",
+                      "com.zq.action.ILL_STATE", "com.zq.canbus.action.DATA", "com.zq.canbus.DATA",
+                      "com.dofun.carsetting.KEY", "com.dofun.carsetting.ILL", "com.dofun.carsetting.CAN",
+                      "com.canbus.action.DATA", "com.microntek.irkeyDown", "com.microntek.canbus",
+                      "com.ts.canbus.KEY", "android.intent.action.MEDIA_BUTTON", "android.intent.action.VOICE_COMMAND"
+                  )
+                  val filter = IntentFilter().apply { actions.forEach { addAction(it) } }
+                  val rcv = object : BroadcastReceiver() {
+                      override fun onReceive(c: Context?, i: Intent?) {
+                          recordSignal("BROADCAST", "action=${i?.action} ${dumpExtras(i)}")
+                      }
+                  }
+                  try {
+                      if (Build.VERSION.SDK_INT >= 33) registerReceiver(rcv, filter, Context.RECEIVER_EXPORTED)
+                      else registerReceiver(rcv, filter)
+                  } catch (_: Throwable) {}
+              }
+
+              private fun snapshotSystemSettings(initial: Boolean) {
+                  val tables = listOf(
+                      "SYS" to Settings.System.CONTENT_URI,
+                      "GLB" to Settings.Global.CONTENT_URI
+                  )
+                  for ((prefix, uri) in tables) {
+                      try {
+                          contentResolver.query(uri, arrayOf("name", "value"), null, null, null)?.use { c ->
+                              while (c.moveToNext()) {
+                                  val k = "$prefix:${c.getString(0) ?: continue}"
+                                  val v = c.getString(1) ?: "null"
+                                  val prev = sysSnapshot[k]
+                                  if (!initial && prev != null && prev != v) {
+                                      recordSignal("SETTINGS_CHANGE", "$k zmieniło się: '$prev' -> '$v'")
+                                  }
+                                  sysSnapshot[k] = v
+                              }
+                          }
+                      } catch (_: Throwable) {}
+                  }
+              }
+
+              private fun startSettingsPoller() {
+                  handler.postDelayed(object : Runnable {
+                      override fun run() {
+                          snapshotSystemSettings(initial = false)
+                          handler.postDelayed(this, 350)
+                      }
+                  }, 350)
+              }
+
+              private fun startLogcatSniffer() {
+                  logcatRunning = true
+                  Thread {
+                      try {
+                          Runtime.getRuntime().exec("logcat -c").waitFor()
+                          val proc = Runtime.getRuntime().exec("logcat -v brief")
+                          val br = BufferedReader(InputStreamReader(proc.inputStream))
+                          val keywords = listOf("canbus", "mcu", "zq", "dofun", "ill", "light", "key", "steer", "wheel", "idrive", "c83")
+                          while (logcatRunning) {
+                              val line = br.readLine() ?: break
+                              val low = line.lowercase(Locale.US)
+                              if (!low.contains("e60cansniffer") && keywords.any { low.contains(it) }) {
+                                  runOnUiThread { recordSignal("LOGCAT", line.take(220)) }
+                              }
+                          }
+                      } catch (_: Throwable) {}
+                  }.start()
+              }
+
+              private fun saveReportToStorage() {
+                  val sb = StringBuilder()
+                  sb.append("====================================================\n")
+                  sb.append("RAPORT DIAGNOSTYCZNY CAN / MCU BMW E60 (ZQ9109)\n")
+                  sb.append("Data: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}\n")
+                  sb.append("====================================================\n\n")
+
+                  for (st in steps) {
+                      sb.append(">>> $st\n")
+                      val list = capturedPerStep[st]
+                      if (list.isNullOrEmpty()) {
+                          sb.append("    [NIE WYKRYTO SYGNAŁU DLA TEJ FUNKCJI]\n")
+                      } else {
+                          list.forEach { sb.append("    $it\n") }
+                      }
+                      sb.append("\n")
+                  }
+
+                  sb.append("====================================================\n")
+                  sb.append("POZOSTAŁE / NIEROPOZNANE SYGNAŁY DO ANALIZY:\n")
+                  sb.append("====================================================\n")
+                  if (extraSignals.isEmpty()) sb.append("(Brak dodatkowych sygnałów)\n")
+                  else extraSignals.takeLast(250).forEach { sb.append("$it\n") }
+
+                  val fileName = "E60_CAN_RAPORT.txt"
+                  val savedPaths = mutableListOf<String>()
+                  val dirs = listOf(
+                      Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                      getExternalFilesDir(null)
+                  )
+                  for (d in dirs) {
+                      try {
+                          if (d != null) {
+                              if (!d.exists()) d.mkdirs()
+                              val f = File(d, fileName)
+                              f.writeText(sb.toString())
+                              savedPaths.add(f.absolutePath)
+                          }
+                      } catch (_: Throwable) {}
+                  }
+                  Toast.makeText(this, "Zapisano raport:\n" + savedPaths.joinToString("\n"), Toast.LENGTH_LONG).show()
+                  appendFeed("💾 ZAPISANO RAPORT DO: " + savedPaths.joinToString(" | "))
+              }
+
+              override fun onDestroy() {
+                  logcatRunning = false
+                  try { mediaSession?.isActive = false; mediaSession?.release() } catch (_: Throwable) {}
+                  handler.removeCallbacksAndMessages(null)
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build Sniffer APK
+        run: |
+          cat << 'EOF' > settings.gradle
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "E60CanSniffer"
+          include ':sniffer'
+          EOF
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.3.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          cat << 'EOF' > sniffer/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.example.e60cansniffer'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.example.e60cansniffer"
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+          }
+          EOF
+          gradle assembleDebug
+          APK_SRC=$(find sniffer/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          cp "$APK_SRC" "E60-CAN-Sniffer.apk"
+      - name: Upload Sniffer APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: E60-CAN-Sniffer
+          path: E60-CAN-Sniffer.apk
